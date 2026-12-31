@@ -155,8 +155,10 @@ pub async fn run(cmd: &crate::AuthCommands, cli: &Cli) -> Result<()> {
                         tokio::spawn(async {
                             let mut tick = 0;
                             loop {
-                                eprint!("{}", login_progress_frame(tick));
-                                let _ = io::stderr().flush();
+                                if !auth::is_prompting() {
+                                    eprint!("{}", login_progress_frame(tick));
+                                    let _ = io::stderr().flush();
+                                }
                                 tick += 1;
                                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                             }
