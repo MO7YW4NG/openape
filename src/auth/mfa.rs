@@ -12,9 +12,13 @@ use crate::logger::Logger;
 
 /// How long to wait for the page after the password to turn into something we recognize.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the request for a chosen method may take. Over a lossy connection it can hang for
+/// many seconds, and asking again meanwhile would send a second request.
+const METHOD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Microsoft expires an approval request well before this; it only stops an endless wait.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CODE_ATTEMPTS: usize = 3;
+const MAX_METHOD_ATTEMPTS: usize = 3;
 
 const OTHER_WAY: &str = "#signInAnotherWay";
 const CODE_INPUT: &str = "input[name=\"otc\"]";
@@ -64,6 +68,7 @@ enum State {
     },
     Methods {
         methods: Vec<Method>,
+        error: String,
     },
     Code {
         message: String,
@@ -109,13 +114,36 @@ const STATE_JS: &str = r##"(function() {
         const methods = Array.from(document.querySelectorAll('[data-value]'))
             .filter((el) => visible(el) && !/fido|cert/i.test(el.dataset.value))
             .map((el) => ({value: el.dataset.value, label: el.innerText.trim().replace(/\s+/g, ' ')}));
-        if (methods.length) return {kind: 'methods', methods};
+        if (methods.length) return {
+            kind: 'methods', methods,
+            error: text('#idDiv_SAOTCS_ErrorDescription, #idDiv_SAOTCS_Error, .alert-error, [role="alert"]'),
+        };
         if (find('#KmsiDescription, #KmsiCheckboxField, #idBtn_Accept') || text('#passwordError'))
             return {kind: 'done'};
         return {kind: 'pending'};
     };
     return JSON.stringify(state());
 })()"##;
+
+/// Clicks "Not now" on the "Let's keep your account secure" page; false when it is not offered.
+const SKIP_SETUP_JS: &str = r#"(function() {
+    const visible = (el) => el && el.getBoundingClientRect().width > 0;
+    const known = document.querySelector('#btnAskLater');
+    const link = visible(known) ? known : Array.from(document.querySelectorAll('a, button, [role="button"]'))
+        .find((el) => visible(el)
+            && /^(現在不要|稍後再詢問|稍後再說|not now|ask later|skip for now.*)$/i.test(el.innerText.trim()));
+    if (!link) return false;
+    link.click();
+    return true;
+})()"#;
+
+async fn skip_setup(page: &Page) -> bool {
+    page.evaluate(SKIP_SETUP_JS)
+        .await
+        .ok()
+        .and_then(|v| v.value().and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
 
 async fn read_state(page: &Page) -> State {
     // Evaluation fails while the page navigates; treat that as still loading.
@@ -169,8 +197,19 @@ async fn ask<T>(prompt: &str, parse: impl Fn(&str) -> Option<T>) -> anyhow::Resu
     }
 }
 
-async fn choose_method(page: &Page, methods: &[Method]) -> anyhow::Result<()> {
-    let index = if methods.len() == 1 {
+/// Without a terminal only an app approval works: it needs no typing, just the number shown.
+fn approval_method(methods: &[Method]) -> Option<usize> {
+    methods
+        .iter()
+        .position(|m| m.value.contains("Notification"))
+}
+
+async fn choose_method(page: &Page, methods: &[Method], interactive: bool) -> anyhow::Result<()> {
+    let index = if !interactive {
+        approval_method(methods).ok_or_else(|| {
+            anyhow::anyhow!("Two-factor authentication requires an interactive terminal.")
+        })?
+    } else if methods.len() == 1 {
         0
     } else {
         eprintln!("Two-factor authentication required. Choose a verification method:");
@@ -186,15 +225,26 @@ async fn choose_method(page: &Page, methods: &[Method]) -> anyhow::Result<()> {
     js_click(page, &format!("[data-value=\"{value}\"]")).await
 }
 
+/// Microsoft opens the default method directly; go back to the full list.
+async fn open_method_list(page: &Page) -> anyhow::Result<()> {
+    js_click(page, OTHER_WAY).await?;
+    wait_for_state(page, Duration::from_secs(5), |s| {
+        matches!(s, State::Methods { .. })
+    })
+    .await;
+    Ok(())
+}
+
 /// Walk the user through the Microsoft second factor. Returns right away when there is none.
 pub(super) async fn complete_if_required(page: &Page, log: &Logger) -> anyhow::Result<()> {
     let interactive = io::stdin().is_terminal();
-    // Without a terminal no menu is possible, so stay on Microsoft's default method.
-    let mut method_chosen = !interactive;
+    let mut method_chosen = false;
+    let mut method_attempts = 0;
+    let mut setup_skipped = false;
     let mut shown_number: Option<String> = None;
     let mut code_attempts = 0;
     let mut guard: Option<PromptGuard> = None;
-    let give_up = Instant::now() + TOTAL_TIMEOUT;
+    let mut give_up = Instant::now() + TOTAL_TIMEOUT;
 
     loop {
         let state = wait_for_state(page, PAGE_TIMEOUT, |s| *s != State::Pending).await;
@@ -212,33 +262,59 @@ pub(super) async fn complete_if_required(page: &Page, log: &Logger) -> anyhow::R
                 log.info(&format!("No two-factor page recognized (title: {title})."));
                 return Ok(());
             }
-            State::Setup => anyhow::bail!(
-                "Microsoft requires this account to set up a verification method. \
-                 Sign in to iLearning in a normal browser once to register one, then run `openape login` again."
-            ),
-            State::Failed { message } => {
-                anyhow::bail!("Two-factor authentication failed: {message}")
-            }
-            State::Code { other_way: true, .. } | State::Approve { other_way: true, .. }
-                if !method_chosen =>
-            {
-                // Microsoft opens the default method directly; go back to the full list.
-                method_chosen = true;
-                js_click(page, OTHER_WAY).await?;
-                wait_for_state(page, Duration::from_secs(5), |s| {
-                    matches!(s, State::Methods { .. })
+            State::Setup => {
+                if setup_skipped || !skip_setup(page).await {
+                    anyhow::bail!(
+                        "Microsoft requires this account to set up a verification method. \
+                         Sign in to iLearning in a normal browser once to register one, then run `openape login` again."
+                    );
+                }
+                setup_skipped = true;
+                log.info("Skipped the request to add another verification method.");
+                wait_for_state(page, METHOD_TIMEOUT, |s| {
+                    !matches!(s, State::Pending | State::Setup)
                 })
                 .await;
             }
-            State::Methods { methods } => {
-                if !interactive && methods.len() > 1 {
-                    anyhow::bail!("Two-factor authentication requires an interactive terminal.");
+            State::Failed { message } => {
+                anyhow::bail!("Two-factor authentication failed: {message}")
+            }
+            State::Code {
+                other_way: true, ..
+            } if !method_chosen => {
+                method_chosen = true;
+                open_method_list(page).await?;
+            }
+            State::Approve {
+                other_way: true, ..
+            } if !method_chosen && interactive => {
+                method_chosen = true;
+                open_method_list(page).await?;
+            }
+            State::Methods { methods, error } => {
+                let reason = if error.is_empty() {
+                    "Microsoft did not respond."
+                } else {
+                    &error
+                };
+                if method_attempts == MAX_METHOD_ATTEMPTS {
+                    anyhow::bail!("Two-factor authentication failed: {reason}");
                 }
+                if method_attempts > 0 {
+                    eprintln!("{reason} Trying again.");
+                }
+                method_attempts += 1;
                 method_chosen = true;
                 shown_number = None;
-                choose_method(page, &methods).await?;
-                wait_for_state(page, PAGE_TIMEOUT, |s| {
-                    !matches!(s, State::Pending | State::Methods { .. })
+                choose_method(page, &methods, interactive).await?;
+                give_up = Instant::now() + TOTAL_TIMEOUT;
+                eprintln!("Contacting Microsoft...");
+                // Give an error from the previous attempt time to disappear.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                wait_for_state(page, METHOD_TIMEOUT, |s| match s {
+                    State::Pending => false,
+                    State::Methods { error, .. } => !error.is_empty(),
+                    _ => true,
                 })
                 .await;
             }
@@ -262,7 +338,14 @@ pub(super) async fn complete_if_required(page: &Page, log: &Logger) -> anyhow::R
                     anyhow::bail!("Two-factor authentication requires an interactive terminal.");
                 }
                 if code_attempts > 0 {
-                    eprintln!("{}", if error.is_empty() { "The code was not accepted." } else { &error });
+                    eprintln!(
+                        "{}",
+                        if error.is_empty() {
+                            "The code was not accepted."
+                        } else {
+                            &error
+                        }
+                    );
                 }
                 if code_attempts == MAX_CODE_ATTEMPTS {
                     anyhow::bail!("Two-factor authentication failed: too many wrong codes.");
@@ -272,12 +355,15 @@ pub(super) async fn complete_if_required(page: &Page, log: &Logger) -> anyhow::R
                 }
                 code_attempts += 1;
                 let code = ask("Verification code: ", parse_code).await?;
+                give_up = Instant::now() + TOTAL_TIMEOUT;
                 js_fill_input(page, CODE_INPUT, &code, log).await?;
                 js_click(page, CODE_SUBMIT).await?;
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                wait_for_state(page, PAGE_TIMEOUT, |s| {
-                    !matches!(s, State::Code { error, .. } if error.is_empty())
-                })
+                wait_for_state(
+                    page,
+                    PAGE_TIMEOUT,
+                    |s| !matches!(s, State::Code { error, .. } if error.is_empty()),
+                )
                 .await;
             }
         }
@@ -350,12 +436,12 @@ mod tests {
         }
 
         page.set_content(
-            "<div data-value=FidoKey>Passkey</div>\
+            "<div class=alert-error>Try again</div><div data-value=FidoKey>Passkey</div>\
              <div data-value=PhoneAppOTP onclick=\"document.body.innerHTML='<input name=otc>'\">Use a code</div>",
         )
         .await
         .unwrap();
-        let State::Methods { methods } = read_state(page).await else {
+        let State::Methods { methods, error } = read_state(page).await else {
             panic!("method list not recognized");
         };
         assert_eq!(
@@ -365,8 +451,21 @@ mod tests {
                 label: "Use a code".into()
             }]
         );
-        choose_method(page, &methods).await.unwrap();
+        assert_eq!(error, "Try again");
+        assert_eq!(approval_method(&methods), None);
+        choose_method(page, &methods, true).await.unwrap();
         assert!(matches!(read_state(page).await, State::Code { .. }));
+
+        assert!(!skip_setup(page).await);
+        page.set_content(
+            "<a onclick=\"document.body.innerHTML='<input id=KmsiCheckboxField>'\">現在不要</a>\
+             <button id=idSubmit_ProofUp_Redirect>Next</button>",
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_state(page).await, State::Setup);
+        assert!(skip_setup(page).await);
+        assert_eq!(read_state(page).await, State::Done);
 
         close_browser(launched).await;
     }

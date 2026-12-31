@@ -17,7 +17,9 @@ const USE_PASSWORD: &str = "[data-test-cred-id=\"1\"]";
 const DECLINE_PASSKEY_JS: &str = "if (navigator.credentials) navigator.credentials.get = () => \
      Promise.reject(new DOMException('No passkey available', 'NotAllowedError'));";
 
-const PASSWORD_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Generous on purpose: one dropped connection to Microsoft costs well over ten seconds.
+const REDIRECT_TIMEOUT: Duration = Duration::from_secs(45);
+const PASSWORD_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Authentication session exchange failed (page: {location}).")]
@@ -656,7 +658,7 @@ pub async fn perform_headless_login(
             }
         }
 
-        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let retry_deadline = tokio::time::Instant::now() + REDIRECT_TIMEOUT;
         loop {
             if let Ok(Some(url)) = page.url().await {
                 if url.contains(&base_domain)
