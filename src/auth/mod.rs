@@ -2,6 +2,7 @@
 
 pub mod browser;
 mod credentials;
+mod mfa;
 mod microsoft;
 mod token;
 
@@ -11,6 +12,7 @@ pub use browser::{
     set_cookies, Cookie, LaunchedBrowser,
 };
 pub use credentials::StoredCredentials;
+pub use mfa::is_prompting;
 use token::{extract_token_from_custom_scheme, SessionMeta};
 
 use std::fs;

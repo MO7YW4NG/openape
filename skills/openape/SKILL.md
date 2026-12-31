@@ -23,6 +23,8 @@ metadata:
 >
 > `openape login` uses stored OS credentials automatically. It only prompts for
 > a login method when no credentials are stored.
+> If the account has 2FA, login asks the user in the terminal to pick a method and
+> then shows an Authenticator number or asks for a code. Let the user run it.
 
 ```bash
 openape <command> [subcommand] [args] [flags]

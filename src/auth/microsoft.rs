@@ -10,7 +10,14 @@ const SUBMIT_BUTTON_SELECTOR: &str = "#idSIButton9";
 const STAY_SIGNED_IN_YES: &str = "#idSIButton9";
 const STAY_SIGNED_IN_ACCEPT: &str = "#idBtn_Accept";
 
-const PASSWORD_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+/// "Use my password" in Microsoft's "Choose a way to sign in" list.
+const USE_PASSWORD: &str = "[data-test-cred-id=\"1\"]";
+/// Accounts with a passkey are sent to a passkey prompt first, which a headless browser can
+/// never answer. Declining it makes Microsoft offer the other sign-in methods.
+const DECLINE_PASSKEY_JS: &str = "if (navigator.credentials) navigator.credentials.get = () => \
+     Promise.reject(new DOMException('No passkey available', 'NotAllowedError'));";
+
+const PASSWORD_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Authentication session exchange failed (page: {location}).")]
@@ -36,7 +43,7 @@ async fn js_element_visible(page: &Page, selector: &str) -> bool {
     let js = format!(
         r#"(function() {{
             const el = document.querySelector('{}');
-            if (!el) return false;
+            if (!el || el.classList.contains('moveOffScreen')) return false;
             const style = window.getComputedStyle(el);
             const rect = el.getBoundingClientRect();
             return style.display !== 'none'
@@ -54,7 +61,7 @@ async fn js_element_visible(page: &Page, selector: &str) -> bool {
 }
 
 /// Fill a form input via JavaScript: focus, set value, dispatch events.
-async fn js_fill_input(
+pub(super) async fn js_fill_input(
     page: &Page,
     selector: &str,
     value: &str,
@@ -199,7 +206,7 @@ async fn fill_password_field(page: &Page, password: &str, log: &Logger) -> anyho
 }
 
 /// Click an element via JavaScript.
-async fn js_click(page: &Page, selector: &str) -> anyhow::Result<()> {
+pub(super) async fn js_click(page: &Page, selector: &str) -> anyhow::Result<()> {
     let escaped_selector = selector.replace('\'', "\\'");
     let js = format!(
         r#"(function() {{
@@ -268,14 +275,21 @@ async fn wait_for_password_page(
     page: &Page,
     base_domain: &str,
     timeout: Duration,
-    _log: &Logger,
+    log: &Logger,
 ) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if js_element_exists(page, "input[name='passwd']").await
-            || js_element_exists(page, "input[type='password']").await
-        {
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("Timed out waiting for password page");
+        }
+        if password_input_visible(page).await {
             return Ok(());
+        }
+        if js_element_visible(page, USE_PASSWORD).await {
+            log.info("Choosing password sign-in...");
+            let _ = js_click(page, USE_PASSWORD).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
         }
         if let Ok(Some(url)) = page.url().await {
             if url.contains(base_domain)
@@ -287,9 +301,6 @@ async fn wait_for_password_page(
         }
         if stay_signed_in_selector(page).await.is_some() {
             anyhow::bail!("STAY_SIGNED_IN");
-        }
-        if tokio::time::Instant::now() > deadline {
-            anyhow::bail!("Timed out waiting for password page");
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -311,11 +322,17 @@ async fn wait_for_email_page(page: &Page, timeout: Duration, _log: &Logger) -> a
     }
 }
 
+/// The email page already carries an off-screen `passwd` input, so existence is not enough:
+/// a password typed there is lost when the real password page renders.
+async fn password_input_visible(page: &Page) -> bool {
+    js_element_visible(page, "input[name='passwd']").await
+        || js_element_visible(page, "input[type='password']").await
+}
+
 async fn auth_input_visible(page: &Page) -> bool {
     js_element_visible(page, "input[name='loginfmt']").await
         || js_element_visible(page, "input[type='email']").await
-        || js_element_visible(page, "input[name='passwd']").await
-        || js_element_visible(page, "input[type='password']").await
+        || password_input_visible(page).await
 }
 
 async fn stay_signed_in_selector(page: &Page) -> Option<&'static str> {
@@ -505,17 +522,13 @@ async fn complete_password_login(
     log: &Logger,
 ) -> anyhow::Result<()> {
     log.info("Entering password...");
-    js_wait_for_element(
-        page,
-        "input[name='passwd']",
-        Some("input[type='password']"),
-        PASSWORD_WAIT_TIMEOUT,
-        log,
-    )
-    .await
-    .context(
-        "Timed out waiting for password input (MFA may be required, or the account may not exist)",
-    )?;
+    let deadline = tokio::time::Instant::now() + PASSWORD_WAIT_TIMEOUT;
+    while !password_input_visible(page).await {
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("Timed out waiting for password input (the account may not exist)");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
     tokio::time::sleep(Duration::from_millis(800)).await;
     fill_password_field(page, password, log).await?;
     wait_for_sign_in_button_ready(page, Duration::from_secs(5)).await?;
@@ -533,6 +546,7 @@ async fn complete_password_login(
         .await
         .context("Failed to click Sign in button")?;
 
+    super::mfa::complete_if_required(page, log).await?;
     let _ = handle_stay_signed_in_prompt(page, log).await?;
     if auth_input_visible(page).await {
         match microsoft_error_text(page).await {
@@ -555,6 +569,10 @@ pub async fn perform_headless_login(
 
     let base_domain = base_url.replace("https://", "").replace("http://", "");
     let email = Zeroizing::new(format!("{student_id}@o365st.cycu.edu.tw"));
+
+    page.evaluate_on_new_document(DECLINE_PASSKEY_JS)
+        .await
+        .context("Failed to prepare the login page")?;
 
     // Step 1: Navigate to Moodle login page to trigger SSO redirect
     page.goto(&format!("{}/login/index.php", base_url))
@@ -858,7 +876,7 @@ pub async fn perform_headless_login(
             .await
             .context("Failed to click Next button")?;
 
-        match wait_for_password_page(page, &base_domain, Duration::from_secs(8), log).await {
+        match wait_for_password_page(page, &base_domain, PASSWORD_WAIT_TIMEOUT, log).await {
             Ok(()) => {}
             Err(e) if e.to_string().contains("REDIRECTED_BACK") => {
                 log.success("Login completed (redirected back to Moodle during password wait).");
